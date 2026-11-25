@@ -1,8 +1,9 @@
 import Foundation
 
 /// Parses arXiv / ar5iv / HuggingFace Papers URLs by fetching LaTeXML HTML
-/// (`arxiv.org/html/{id}` with fallback to `ar5iv.labs.arxiv.org/html/{id}`)
-/// and rebuilding clean, whitelist-sanitized semantic HTML + Markdown.
+/// (`arxiv.org/html/{id}` with fallback to `ar5iv.labs.arxiv.org/html/{id}`),
+/// preserving semantic `ltx_*` LaTeXML structure under strict whitelist sanitization
+/// so downstream readers can render papers faithfully with `ar5iv-css`.
 public struct ArxivParser: WebReadifyParser {
     public let name = "arxiv"
 
@@ -105,7 +106,7 @@ public struct ArxivParser: WebReadifyParser {
         html.contains("ltx_document") || html.contains("ltx_page_main")
     }
 
-    // MARK: - LaTeXML Cleaner
+    // MARK: - LaTeXML Sanitizer (Preserve ltx_* Semantic DOM)
 
     static func parseLaTeXML(
         html: String,
@@ -127,7 +128,7 @@ public struct ArxivParser: WebReadifyParser {
             .flatMap { URL(string: $0, relativeTo: pageURL)?.absoluteURL }
             ?? pageURL
 
-        // 1. Metadata extraction (before stripping header elements from body).
+        // 1. Metadata extraction before stripping title/author header blocks.
         let titleText = extractTitle(root: root, doc: doc)
         let authorsText = extractAuthors(root: root, doc: doc)
         let publishedText = extractPublished(root: root, doc: doc)
@@ -135,11 +136,13 @@ public struct ArxivParser: WebReadifyParser {
 
         let body = root.clone(deep: true)
 
-        // 2. Remove page chrome & duplicated metadata blocks.
+        // 2. Remove page chrome, scripts, and reader-duplicated metadata blocks.
         let removeSelectors = [
             "script", "style", "noscript", "nav", "header", "footer",
+            "iframe", "embed", "form", "input", "button", "select", "textarea",
             ".ltx_page_header", ".ltx_page_footer", ".ltx_page_navbar",
             ".ar5iv-footer", ".package-alerts", ".ltx_ERROR", ".ltx_listing_data",
+            ".ltx_watermark",
             "h1.ltx_title_document", ".ltx_authors", ".ltx_dates", ".ltx_classification",
             ".ltx_keywords", ".ltx_role_dedicatory",
         ]
@@ -147,64 +150,32 @@ public struct ArxivParser: WebReadifyParser {
             for el in body.all(selector) { el.remove() }
         }
 
-        // Remove small UI icon SVGs that are not inside figures.
-        for svg in body.all("svg") where svg.closest("figure") == nil {
-            svg.remove()
-        }
-
-        // 3. Resolve relative URLs & convert <object type="image/svg+xml"> to <img>.
+        // 3. Minimal cross-platform fixes:
+        //    - Convert <object type="image/svg+xml"> to <img class="ltx_graphics"> so WKWebView,
+        //      dark-mode image filters, and lightbox zoom work uniformly.
+        //    - Promote LaTeXML CSS-table spans (`span.ltx_tabular`, emitted inside \resizebox) to real
+        //      `<table>` while preserving all `ltx_*` classes/styles, because CSS tables ignore colspan.
+        //    - Resolve relative media/link URLs against <base>/pageURL.
+        //    - Annotate <math> with data-latex and strip <annotation> so DOM textContent stays clean.
         convertSVGObjects(in: body, doc: doc, baseURL: baseURL, removeImages: options.removeImages)
+        promoteSpanTabulars(in: body)
+        deduplicateAbstractHeading(in: body)
         resolveMediaAndLinks(in: body, baseURL: baseURL, pageURL: pageURL, removeImages: options.removeImages)
+        prepareMathElements(in: body)
 
-        // 4. Extract inline footnotes into a dedicated footnotes section.
-        let footnotes = extractFootnotes(in: body, doc: doc)
+        // 4. Strict whitelist sanitization while preserving ltx_* classes, MathML, and safe inline styles.
+        sanitizeTree(body)
 
-        // 5. Convert equation tables, listings, and remaining math nodes.
-        convertEquationTables(in: body, doc: doc)
-        convertMathElements(in: body, doc: doc)
-        convertListings(in: body, doc: doc)
+        let innerHTML = body.innerHTML.trimmed
+        guard !innerHTML.isEmpty else { return nil }
 
-        // 6. Normalize structural academic elements (abstract, lists, figures, tables, callouts, bibliography, headings).
-        normalizeAbstract(in: body, doc: doc)
-        normalizeLists(in: body, doc: doc)
-        convertSpanTabulars(in: body)
-        normalizeFiguresAndTables(in: body, doc: doc)
-        normalizeCallouts(in: body)
-        normalizeBibliography(in: body, doc: doc)
-        normalizeHeadings(in: body, doc: doc)
+        // Wrap in .ltx_document so all ar5iv-css `.ltx_document ...` selectors match natively.
+        let cleanHTML = "<div class=\"ltx_document\">\(innerHTML)</div>"
 
-        // 7. Append footnotes section before references (or at end).
-        if !footnotes.isEmpty {
-            let section = doc.createElement("section")
-            section.setAttribute("id", "footnotes")
-            section.setAttribute("class", "paper-footnotes")
-            let h2 = doc.createElement("h2")
-            h2.appendChild(doc.createTextNode("Footnotes"))
-            section.appendChild(h2)
-            let ol = doc.createElement("ol")
-            for note in footnotes { ol.appendChild(note) }
-            section.appendChild(ol)
-            if let refs = body.querySelector("section.paper-references") {
-                refs.parentNode?.insertBefore(section, refs)
-            } else {
-                body.appendChild(section)
-            }
-        }
-
-        // 8. Final strict whitelist sanitize pass (only keeping referenced or structural IDs).
-        var referencedIDs = Set<String>()
-        for link in body.all("a[href^=\"#\"]") {
-            if let href = link.getAttribute("href"), href.count > 1 {
-                referencedIDs.insert(String(href.dropFirst()))
-            }
-        }
-        sanitizeTree(body, doc: doc, referencedIDs: referencedIDs)
-
-        let cleanHTML = body.innerHTML.trimmed
-        guard !cleanHTML.isEmpty else { return nil }
-
-        // Produce clean Markdown from the same sanitized HTML (math-inline/math-display are natively handled).
-        let markdown = MarkdownConverter.convert(cleanHTML).trimmed
+        // 5. Build Markdown view from a clone with LaTeX placeholders for CLI / markdown consumers.
+        let mdClone = body.clone(deep: true)
+        replaceMathForMarkdown(in: mdClone, doc: doc)
+        let markdown = MarkdownConverter.convert(mdClone.innerHTML).trimmed
         let plainWordCount = TextMetrics.countWords(body.textContent)
 
         let firstImage = body.querySelector("img")?.getAttribute("src") ?? ""
@@ -265,7 +236,6 @@ public struct ArxivParser: WebReadifyParser {
             return text.isEmpty ? nil : text
         }
         if !names.isEmpty {
-            // Preserve order, deduplicate.
             var seen = Set<String>()
             let unique = names.filter { seen.insert($0).inserted }
             return unique.joined(separator: ", ")
@@ -314,9 +284,15 @@ public struct ArxivParser: WebReadifyParser {
             }
             let img = doc.createElement("img")
             img.setAttribute("src", resolved)
+            let existingClasses = obj.classList.filter { $0.hasPrefix("ltx_") }
+            let classes = existingClasses.contains("ltx_graphics") ? existingClasses : ["ltx_graphics"] + existingClasses
+            img.setAttribute("class", classes.joined(separator: " "))
             let alt = cleanWhitespace(obj.textContent)
             img.setAttribute("alt", alt.isEmpty ? "Figure" : alt)
             if !obj.id.isEmpty { img.setAttribute("id", obj.id) }
+            if let width = obj.getAttribute("width"), !width.isEmpty { img.setAttribute("width", width) }
+            if let height = obj.getAttribute("height"), !height.isEmpty { img.setAttribute("height", height) }
+            if let style = obj.getAttribute("style"), !style.isEmpty { img.setAttribute("style", style) }
             obj.replaceWith(img)
         }
     }
@@ -348,7 +324,6 @@ public struct ArxivParser: WebReadifyParser {
                 continue
             }
             if href.hasPrefix("#") {
-                link.setAttribute("class", "paper-ref")
                 continue
             }
             if href.lowercased().hasPrefix("javascript:") || href.lowercased().hasPrefix("data:") {
@@ -359,7 +334,6 @@ public struct ArxivParser: WebReadifyParser {
                 if let fragment = resolvedURL.fragment, !fragment.isEmpty,
                    stripFragment(resolvedURL) == pageBaseNoFragment {
                     link.setAttribute("href", "#\(fragment)")
-                    link.setAttribute("class", "paper-ref")
                 } else if ["http", "https", "mailto"].contains(resolvedURL.scheme?.lowercased() ?? "") {
                     link.setAttribute("href", resolvedURL.absoluteString)
                 } else {
@@ -389,39 +363,53 @@ public struct ArxivParser: WebReadifyParser {
         return url.absoluteString
     }
 
-    // MARK: - Footnotes
-
-    private static func extractFootnotes(in body: DOMElement, doc: DOMDocument) -> [DOMElement] {
-        var collected: [DOMElement] = []
-        var counter = 0
-        for note in body.all(".ltx_note") {
-            guard note.parentNode != nil else { continue }
-            let content = note.querySelector(".ltx_note_content") ?? note
-            let clone = content.clone(deep: true)
-            for mark in clone.all(".ltx_note_mark, .ltx_tag_note") { mark.remove() }
-            guard !cleanWhitespace(clone.textContent).isEmpty else {
-                note.remove()
-                continue
+    /// Promotes LaTeXML CSS-table spans (`span.ltx_tabular`) into semantic `<table>` elements while
+    /// keeping every `ltx_*` class and inline style intact, so browsers honor `colspan`/`rowspan`
+    /// alongside `ar5iv-css` table styling.
+    private static func promoteSpanTabulars(in body: DOMElement) {
+        for tabular in body.all("span.ltx_tabular, div.ltx_tabular") {
+            // Avoid invalid `<p><table>` nesting which causes HTML parsers to split the parent `<p>`.
+            var ancestor = tabular.parentElement
+            while let parent = ancestor {
+                if parent.localName == "p" {
+                    parent.setLocalName("div")
+                }
+                if parent.localName == "figure" || parent.localName == "section" || parent.localName == "article" {
+                    break
+                }
+                ancestor = parent.parentElement
             }
-            counter += 1
-            let noteID = "fn-\(counter)"
-            let li = doc.createElement("li")
-            li.setAttribute("id", noteID)
-            Utils.transferContent(clone, li)
-            collected.append(li)
-
-            let ref = doc.createElement("a")
-            ref.setAttribute("href", "#\(noteID)")
-            ref.setAttribute("class", "footnote-ref paper-ref")
-            let sup = doc.createElement("sup")
-            sup.appendChild(doc.createTextNode(String(counter)))
-            ref.appendChild(sup)
-            note.replaceWith(ref)
+            tabular.setLocalName("table")
+            for el in tabular.all("span.ltx_thead, div.ltx_thead") { el.setLocalName("thead") }
+            for el in tabular.all("span.ltx_tbody, div.ltx_tbody") { el.setLocalName("tbody") }
+            for el in tabular.all("span.ltx_tfoot, div.ltx_tfoot") { el.setLocalName("tfoot") }
+            for el in tabular.all("span.ltx_tr, div.ltx_tr") { el.setLocalName("tr") }
+            for cell in tabular.all("span.ltx_th, div.ltx_th, span.ltx_td, div.ltx_td") {
+                let classes = cell.classList
+                cell.setLocalName(classes.contains("ltx_th") ? "th" : "td")
+                for cls in classes {
+                    if cls.hasPrefix("ltx_colspan_"), let n = Int(cls.dropFirst("ltx_colspan_".count)), n > 1 {
+                        cell.setAttribute("colspan", String(n))
+                    } else if cls.hasPrefix("ltx_rowspan_"), let n = Int(cls.dropFirst("ltx_rowspan_".count)), n > 1 {
+                        cell.setAttribute("rowspan", String(n))
+                    }
+                }
+            }
         }
-        return collected
     }
 
-    // MARK: - Equations & Math
+    private static func deduplicateAbstractHeading(in body: DOMElement) {
+        guard let abs = body.querySelector(".ltx_abstract"),
+              abs.querySelector(".ltx_title_abstract") != nil,
+              let firstP = abs.querySelector("p.ltx_p"),
+              let firstEl = firstP.firstElementChild else { return }
+        let label = cleanWhitespace(firstEl.textContent).lowercased()
+        if label == "abstract" || label == "abstract." || label == "abstract:" {
+            firstEl.remove()
+        }
+    }
+
+    // MARK: - MathML Preparation
 
     private static func extractLatex(from math: DOMElement) -> String {
         if let ann = math.querySelector("annotation[encoding=\"application/x-tex\"]")?.textContent.trimmed,
@@ -436,349 +424,127 @@ public struct ArxivParser: WebReadifyParser {
         return cleanWhitespace(math.textContent)
     }
 
-    private static func convertEquationTables(in body: DOMElement, doc: DOMDocument) {
-        let tables = body.all("table.ltx_equation, table.ltx_equationgroup")
-        for table in tables {
-            guard table.parentNode != nil else { continue }
-            let container = doc.createElement("div")
-            container.setAttribute("class", "math-block")
-            if !table.id.isEmpty { container.setAttribute("id", table.id) }
-
-            let rows = table.all("tr.ltx_eqn_row")
-            let targetRows = rows.isEmpty ? table.all("tr") : rows
-            var addedRow = false
-
-            for tr in targetRows {
-                let maths = tr.all("math")
-                let texParts = maths.map(extractLatex).filter { !$0.isEmpty }
-                guard !texParts.isEmpty else { continue }
-
-                let rowDiv = doc.createElement("div")
-                rowDiv.setAttribute("class", "math-row")
-                if !tr.id.isEmpty, tr.id != table.id { rowDiv.setAttribute("id", tr.id) }
-
-                let tex = texParts.count == 1 ? texParts[0] : texParts.joined(separator: " ")
-                let mathSpan = doc.createElement("span")
-                mathSpan.setAttribute("class", "math math-display")
-                mathSpan.setAttribute("data-latex", tex)
-                mathSpan.appendChild(doc.createTextNode(tex))
-                rowDiv.appendChild(mathSpan)
-
-                if let eqnoEl = tr.querySelector(".ltx_eqn_eqno") {
-                    let eqnoText = cleanWhitespace(eqnoEl.textContent)
-                    if !eqnoText.isEmpty {
-                        let eqno = doc.createElement("span")
-                        eqno.setAttribute("class", "math-eqno")
-                        eqno.appendChild(doc.createTextNode(eqnoText))
-                        rowDiv.appendChild(eqno)
-                    }
-                }
-                container.appendChild(rowDiv)
-                addedRow = true
+    /// Preserves native MathML for fallback rendering, attaches `data-latex` for KaTeX/translation,
+    /// and removes `<annotation>` / `<annotation-xml>` so hidden TeX source does not pollute `textContent`.
+    private static func prepareMathElements(in body: DOMElement) {
+        for math in body.all("math") {
+            let tex = extractLatex(from: math)
+            if !tex.isEmpty {
+                math.setAttribute("data-latex", tex)
             }
-
-            if addedRow {
-                table.replaceWith(container)
+            for ann in math.all("annotation, annotation-xml") {
+                ann.remove()
+            }
+            for sem in math.all("semantics") {
+                unwrap(sem)
             }
         }
     }
 
-    private static func convertMathElements(in body: DOMElement, doc: DOMDocument) {
-        for math in body.all("math") {
-            guard math.parentNode != nil else { continue }
-            let tex = extractLatex(from: math)
-            guard !tex.isEmpty else {
-                math.remove()
-                continue
-            }
+    private static func replaceMathForMarkdown(in root: DOMElement, doc: DOMDocument) {
+        for math in root.all("math") {
+            let tex = math.getAttribute("data-latex")?.trimmed ?? cleanWhitespace(math.textContent)
+            guard !tex.isEmpty else { math.remove(); continue }
             let isDisplay = math.getAttribute("display")?.lowercased() == "block"
+                || math.closest("table.ltx_equation, table.ltx_equationgroup") != nil
             let el = doc.createElement(isDisplay ? "div" : "span")
             el.setAttribute("class", isDisplay ? "math math-display" : "math math-inline")
             el.setAttribute("data-latex", tex)
             el.appendChild(doc.createTextNode(tex))
-            if !math.id.isEmpty { el.setAttribute("id", math.id) }
             math.replaceWith(el)
         }
     }
 
-    // MARK: - Code Listings
+    // MARK: - Strict Whitelist Sanitization
 
-    private static func convertListings(in body: DOMElement, doc: DOMDocument) {
-        for listing in body.all(".ltx_listing") {
-            guard listing.parentNode != nil else { continue }
-            let lines = listing.all(".ltx_listingline").map { $0.textContent }
-            let rawText = lines.isEmpty ? listing.textContent : lines.joined(separator: "\n")
-            let trimmed = rawText.trimmingCharacters(in: .newlines)
-            guard !trimmed.trimmed.isEmpty else {
-                listing.remove()
+    private static let allowedHTMLTags: Set<String> = [
+        "a", "abbr", "article", "aside", "b", "bdi", "bdo", "blockquote", "br",
+        "caption", "cite", "code", "col", "colgroup", "dd", "del", "details", "dfn",
+        "div", "dl", "dt", "em", "figcaption", "figure", "h1", "h2", "h3", "h4", "h5", "h6",
+        "hr", "i", "img", "ins", "kbd", "li", "mark", "ol", "p", "pre", "q", "s", "samp",
+        "section", "small", "span", "strong", "sub", "summary", "sup", "table", "tbody",
+        "td", "tfoot", "th", "thead", "time", "tr", "u", "ul", "var", "wbr",
+    ]
+
+    private static let allowedMathMLTags: Set<String> = [
+        "math", "mi", "mn", "mo", "mtext", "mspace", "ms", "mrow", "mfrac", "msqrt",
+        "mroot", "mstyle", "merror", "mpadded", "mphantom", "mfenced", "menclose",
+        "msub", "msup", "msubsup", "munder", "mover", "munderover", "mmultiscripts",
+        "mprescripts", "none", "mtable", "mtr", "mtd", "mlabeledtr", "maligngroup",
+        "malignmark", "mstack", "mlongdiv", "msgroup", "msrow", "mscarries", "mscarry",
+        "msline", "maction",
+    ]
+
+    private static let allowedMathMLAttrs: Set<String> = [
+        "display", "mathvariant", "mathsize", "mathcolor", "mathbackground",
+        "stretchy", "symmetric", "maxsize", "minsize", "largeop", "movablelimits",
+        "accent", "accentunder", "lspace", "rspace", "fence", "separator", "form",
+        "linethickness", "columnalign", "rowalign", "columnspacing", "rowspacing",
+        "columnlines", "rowlines", "frame", "framespacing", "equalrows", "equalcolumns",
+        "displaystyle", "scriptlevel", "columnspan", "rowspan", "notation",
+        "width", "height", "depth", "voffset", "dir",
+    ]
+
+    private static let allowedStyleProperties: Set<String> = [
+        "width", "min-width", "max-width", "height", "min-height", "max-height",
+        "text-align", "vertical-align", "list-style-type", "white-space", "display",
+        "color", "background-color",
+        "border", "border-color", "border-width", "border-style",
+        "border-top", "border-bottom", "border-left", "border-right",
+        "border-top-color", "border-bottom-color", "border-left-color", "border-right-color",
+        "padding", "padding-left", "padding-right", "padding-top", "padding-bottom",
+        "margin", "margin-left", "margin-right", "margin-top", "margin-bottom",
+        "font-size", "font-weight", "font-style", "line-height", "letter-spacing",
+        "text-indent", "transform", "opacity", "visibility",
+        "fill", "stroke", "stroke-width",
+    ]
+
+    private static let droppedTags: Set<String> = [
+        "script", "style", "iframe", "object", "embed", "form", "input", "button",
+        "textarea", "select", "option", "noscript", "template", "link", "meta",
+        "base", "canvas", "audio", "video", "source", "annotation", "annotation-xml",
+    ]
+
+    private static func sanitizeTree(_ node: DOMElement) {
+        let children = node.childNodes
+        for child in children {
+            if child.nodeType == .comment {
+                child.remove()
                 continue
             }
-            let pre = doc.createElement("pre")
-            if !listing.id.isEmpty { pre.setAttribute("id", listing.id) }
-            let code = doc.createElement("code")
-            code.appendChild(doc.createTextNode(trimmed))
-            pre.appendChild(code)
-            listing.replaceWith(pre)
+            guard let el = child as? DOMElement else { continue }
+            sanitizeElement(el)
         }
     }
 
-    // MARK: - Academic Sections, Figures, Tables, Callouts, Bibliography
-
-    private static func normalizeAbstract(in body: DOMElement, doc: DOMDocument) {
-        guard let abs = body.querySelector(".ltx_abstract") else { return }
-        let section = doc.createElement("section")
-        section.setAttribute("id", "abstract")
-        section.setAttribute("class", "paper-abstract")
-
-        for title in abs.all(".ltx_title_abstract") { title.remove() }
-        // Strip leading bold "Abstract." prefix if repeated inside the first paragraph.
-        if let firstP = abs.querySelector("p"),
-           let firstChild = firstP.firstElementChild,
-           firstChild.textContent.trimmed.lowercased().hasPrefix("abstract") {
-            let label = firstChild.textContent.trimmed.lowercased()
-            if label == "abstract" || label == "abstract." || label == "abstract:" {
-                firstChild.remove()
-            }
-        }
-        Utils.transferContent(abs, section)
-        let heading = doc.createElement("h2")
-        heading.appendChild(doc.createTextNode("Abstract"))
-        section.insertBefore(heading, section.firstChild)
-        abs.replaceWith(section)
-    }
-
-    /// Removes redundant LaTeXML bullet/number tags (`•`, `1.`) that cause double markers in HTML lists,
-    /// and folds custom item labels (`RQ1`, `LCW1`) inline into the item's opening paragraph.
-    private static func normalizeLists(in body: DOMElement, doc: DOMDocument) {
-        let bulletMarkers: Set<String> = ["•", "◦", "▪", "▫", "‣", "⁃", "–", "—", "-", "*", "·"]
-        for list in body.all("ul, ol") {
-            if list.closest(".ltx_bibliography") != nil { continue }
-            var customLabelCount = 0
-            let items = list.children.filter { $0.localName == "li" }
-            for item in items {
-                guard let tag = item.children.first(where: { $0.hasClass("ltx_tag_item") }) else { continue }
-                let label = cleanWhitespace(tag.textContent)
-                let isRedundantBullet = list.localName == "ul" && (label.isEmpty || bulletMarkers.contains(label))
-                let isRedundantNumber = list.localName == "ol" && label.jsTest("^\\(?\\d+[.)]?\\)?$")
-                if isRedundantBullet || isRedundantNumber {
-                    tag.remove()
-                    continue
-                }
-                // Custom label (e.g. "RQ1", "LCW1"): move inline into the opening paragraph.
-                customLabelCount += 1
-                let strong = doc.createElement("strong")
-                strong.setAttribute("class", "item-label")
-                strong.appendChild(doc.createTextNode(label + " "))
-                tag.remove()
-                if let firstP = item.querySelector("p") {
-                    firstP.insertBefore(strong, firstP.firstChild)
-                } else {
-                    item.insertBefore(strong, item.firstChild)
-                }
-            }
-            if !items.isEmpty, customLabelCount == items.count {
-                list.setAttribute("class", "paper-deflist")
-            }
-        }
-    }
-
-    /// Converts LaTeXML CSS-table spans (`span.ltx_tabular`, emitted inside `\resizebox`/`\scalebox`)
-    /// into real semantic `<table>` elements with `colspan`/`rowspan`, alignment, and header promotion.
-    private static func convertSpanTabulars(in body: DOMElement) {
-        for tabular in body.all("span.ltx_tabular, div.ltx_tabular") {
-            tabular.setLocalName("table")
-            for el in tabular.all("span.ltx_thead, div.ltx_thead") { el.setLocalName("thead") }
-            for el in tabular.all("span.ltx_tbody, div.ltx_tbody") { el.setLocalName("tbody") }
-            for el in tabular.all("span.ltx_tfoot, div.ltx_tfoot") { el.setLocalName("tfoot") }
-            for el in tabular.all("span.ltx_tr, div.ltx_tr") { el.setLocalName("tr") }
-
-            let rows = tabular.all("tr")
-            for (rowIndex, row) in rows.enumerated() {
-                let cells = row.children.filter { $0.hasClass("ltx_th") || $0.hasClass("ltx_td") }
-                let isTopRuleRow = rowIndex == 0 && cells.contains { $0.hasClass("ltx_border_tt") }
-                let isSubHeaderRow = rowIndex == 1 && rows.first.map {
-                    $0.children.contains { $0.hasClass("ltx_colspan") || $0.hasClass("ltx_border_tt") }
-                } == true && cells.contains { $0.hasClass("ltx_border_t") || $0.hasClass("ltx_border_b") }
-
-                for cell in cells {
-                    let classes = cell.classList
-                    let isHeader = classes.contains("ltx_th") || isTopRuleRow || isSubHeaderRow
-                    cell.setLocalName(isHeader ? "th" : "td")
-                    for cls in classes {
-                        if cls.hasPrefix("ltx_colspan_"), let n = Int(cls.dropFirst("ltx_colspan_".count)), n > 1 {
-                            cell.setAttribute("colspan", String(n))
-                        } else if cls.hasPrefix("ltx_rowspan_"), let n = Int(cls.dropFirst("ltx_rowspan_".count)), n > 1 {
-                            cell.setAttribute("rowspan", String(n))
-                        } else if cls == "ltx_align_center" {
-                            cell.setAttribute("style", "text-align:center")
-                        } else if cls == "ltx_align_right" {
-                            cell.setAttribute("style", "text-align:right")
-                        }
-                    }
-                }
-            }
-        }
-        // Also preserve alignment on native <table> cells.
-        for cell in body.all("table th, table td") where cell.getAttribute("style") == nil {
-            let classes = cell.classList
-            if classes.contains("ltx_align_center") {
-                cell.setAttribute("style", "text-align:center")
-            } else if classes.contains("ltx_align_right") {
-                cell.setAttribute("style", "text-align:right")
-            }
-        }
-    }
-
-    private static func normalizeFiguresAndTables(in body: DOMElement, doc: DOMDocument) {
-        // Mark tables inside figure.ltx_table and figures with subfigures.
-        for figure in body.all("figure") {
-            let isTable = figure.hasClass("ltx_table") || (figure.querySelector("table") != nil && figure.querySelector("img, svg") == nil)
-            let hasNestedFigures = figure.querySelector("figure") != nil
-            if isTable {
-                figure.setAttribute("class", "paper-table")
-            } else if hasNestedFigures {
-                figure.setAttribute("class", "paper-figure figure-group")
-            } else {
-                figure.setAttribute("class", "paper-figure")
-            }
-        }
-
-        // Wrap data tables in a horizontal scroll container so wide tables never break mobile layout.
-        for table in body.all("table") {
-            guard table.parentNode != nil else { continue }
-            if let parent = table.parentNode as? DOMElement, parent.hasClass("table-scroll") { continue }
-            let wrapper = doc.createElement("div")
-            wrapper.setAttribute("class", "table-scroll")
-            table.parentNode?.insertBefore(wrapper, table)
-            wrapper.appendChild(table)
-        }
-    }
-
-    private static func normalizeCallouts(in body: DOMElement) {
-        for el in body.all(".ltx_theorem, .ltx_proof, .ltx_remark") {
-            el.setAttribute("class", "paper-callout")
-        }
-    }
-
-    private static func normalizeBibliography(in body: DOMElement, doc: DOMDocument) {
-        for bib in body.all("section.ltx_bibliography, .ltx_bibliography") {
-            bib.setLocalName("section")
-            bib.setAttribute("id", bib.id.isEmpty ? "references" : bib.id)
-            bib.setAttribute("class", "paper-references")
-            if let h = bib.querySelector("h1, h2, h3, h4, h5, h6") {
-                h.setLocalName("h2")
-            }
-            for item in bib.all("li.ltx_bibitem") {
-                if let tag = item.querySelector(".ltx_tag_bibitem") {
-                    tag.setAttribute("class", "bib-tag")
-                }
-            }
-            if let list = bib.querySelector("ul, ol") {
-                list.setLocalName("ol")
-                list.setAttribute("class", "paper-biblist")
-            }
-        }
-    }
-
-    private static func normalizeHeadings(in body: DOMElement, doc: DOMDocument) {
-        for heading in body.all("h1, h2, h3, h4, h5, h6") {
-            if heading.localName == "h1" {
-                heading.setLocalName("h2")
-            }
-            // Ensure section tags like "1" and title text have a clean space between them.
-            for tag in heading.all(".ltx_tag") {
-                if let next = tag.nextSibling, next.nodeType == .text,
-                   let text = next as? DOMText, !text.data.hasPrefix(" "), !tag.textContent.hasSuffix(" ") {
-                    text.data = " " + text.data
-                }
-            }
-        }
-        // Promote semantic section IDs onto headings if missing on the section itself.
-        _ = doc
-    }
-
-    // MARK: - Strict Whitelist Sanitizer
-
-    private static let allowedTags: Set<String> = [
-        "section", "div", "p", "h2", "h3", "h4", "h5", "h6",
-        "ul", "ol", "li", "dl", "dt", "dd",
-        "blockquote", "pre", "code", "hr", "br",
-        "figure", "figcaption", "img", "svg",
-        "table", "caption", "thead", "tbody", "tfoot", "tr", "th", "td",
-        "a", "strong", "b", "em", "i", "u", "s", "del", "mark", "small", "sub", "sup", "abbr", "span", "cite",
-    ]
-
-    private static let allowedClasses: Set<String> = [
-        "paper-abstract", "paper-figure", "figure-group", "paper-table", "table-scroll",
-        "paper-callout", "paper-references", "paper-biblist", "paper-footnotes",
-        "paper-deflist", "item-label",
-        "paper-ref", "footnote-ref", "bib-tag",
-        "math", "math-inline", "math-display", "math-block", "math-row", "math-eqno",
-    ]
-
-    private static let dropEntirelyTags: Set<String> = [
-        "script", "style", "iframe", "object", "embed", "form", "input",
-        "button", "textarea", "select", "option", "noscript", "template", "canvas", "audio", "video",
-    ]
-
-    private static let structuralIDTags: Set<String> = [
-        "section", "figure", "li", "h2", "h3", "h4", "h5",
-    ]
-
-    private static func sanitizeTree(_ root: DOMElement, doc: DOMDocument, referencedIDs: Set<String>) {
-        let children = Array(root.childNodes)
-        for child in children {
-            switch child.nodeType {
-            case .comment:
-                child.remove()
-            case .element:
-                let el = child as! DOMElement
-                sanitizeElement(el, doc: doc, referencedIDs: referencedIDs)
-            default:
-                break
-            }
-        }
-    }
-
-    private static func sanitizeElement(_ el: DOMElement, doc: DOMDocument, referencedIDs: Set<String>) {
+    private static func sanitizeElement(_ el: DOMElement) {
         let tag = el.localName
 
-        if dropEntirelyTags.contains(tag) {
+        if droppedTags.contains(tag) {
             el.remove()
             return
         }
 
-        // Preserve inline SVGs inside figures (already filtered out non-figure UI icons).
         if tag == "svg" {
-            // Strip event handlers & scripts inside SVG.
-            for bad in el.all("script, foreignObject") { bad.remove() }
-            el.attributes = el.attributes.filter { !$0.name.lowercased().hasPrefix("on") }
+            // Keep figure/TikZ SVGs (`ltx_picture` or inside figure/table), drop stray UI icon SVGs.
+            let isAcademicSVG = el.hasClass("ltx_picture")
+                || el.closest("figure, table, .ltx_figure, .ltx_table") != nil
+            guard isAcademicSVG else {
+                el.remove()
+                return
+            }
+            sanitizeSVG(el)
             return
         }
 
-        // Normalize LaTeXML bold/italic spans before stripping classes.
-        if tag == "span" {
-            let classes = el.classList
-            if classes.contains("ltx_font_bold") {
-                el.setLocalName("strong")
-            } else if classes.contains("ltx_font_italic") || classes.contains("ltx_font_slant") {
-                el.setLocalName("em")
-            } else if classes.contains("ltx_font_typewriter") {
-                el.setLocalName("code")
-            }
-        }
+        sanitizeTree(el)
 
-        // Recurse children first.
-        sanitizeTree(el, doc: doc, referencedIDs: referencedIDs)
-
-        let currentTag = el.localName
-        if !allowedTags.contains(currentTag) {
+        let isMath = allowedMathMLTags.contains(tag)
+        if !isMath && !allowedHTMLTags.contains(tag) {
             unwrap(el)
             return
         }
 
-        // Filter attributes strictly by whitelist.
-        let isMathBlock = el.hasClass("math-block")
         var kept: [DOMAttribute] = []
         for attr in el.attributes {
             let name = attr.name.lowercased()
@@ -786,56 +552,104 @@ public struct ArxivParser: WebReadifyParser {
             switch name {
             case "id":
                 if !val.isEmpty,
-                   referencedIDs.contains(val) || structuralIDTags.contains(currentTag) || isMathBlock {
+                   val != "reader",
+                   !val.hasPrefix("paper-"),
+                   !val.hasPrefix("ar5iv-") {
                     kept.append(DOMAttribute(name: "id", value: val))
                 }
             case "class":
                 let filtered = val.split(whereSeparator: { $0.isWhitespace })
                     .map(String.init)
-                    .filter { allowedClasses.contains($0) }
+                    .filter { $0.hasPrefix("ltx_") && $0.jsTest("^ltx_[A-Za-z0-9_-]+$") }
                 if !filtered.isEmpty {
                     kept.append(DOMAttribute(name: "class", value: filtered.joined(separator: " ")))
                 }
-            case "href" where currentTag == "a":
+            case "style":
+                if let safeStyle = sanitizeStyle(val) {
+                    kept.append(DOMAttribute(name: "style", value: safeStyle))
+                }
+            case "href" where tag == "a":
                 kept.append(DOMAttribute(name: "href", value: val))
-            case "src" where currentTag == "img":
+            case "src" where tag == "img":
                 kept.append(DOMAttribute(name: "src", value: val))
-            case "alt" where currentTag == "img":
+            case "alt" where tag == "img":
                 kept.append(DOMAttribute(name: "alt", value: val))
+            case "title":
+                if !val.isEmpty { kept.append(DOMAttribute(name: "title", value: val)) }
+            case "width", "height":
+                if tag == "img" || isMath, val.jsTest("^[0-9.]+(?:px|em|rem|ex|pt|%)?$") {
+                    kept.append(DOMAttribute(name: name, value: val))
+                }
             case "colspan", "rowspan":
-                if (currentTag == "td" || currentTag == "th"), let n = Int(val), n > 1 {
+                if (tag == "td" || tag == "th" || isMath), let n = Int(val), n > 1 {
                     kept.append(DOMAttribute(name: name, value: String(n)))
                 }
-            case "style":
-                if (currentTag == "td" || currentTag == "th"),
-                   val == "text-align:center" || val == "text-align:right" || val == "text-align:left" {
-                    kept.append(DOMAttribute(name: "style", value: val))
+            case "headers", "scope":
+                if tag == "td" || tag == "th", !val.isEmpty {
+                    kept.append(DOMAttribute(name: name, value: val))
                 }
-            case "data-latex":
+            case "start", "value", "type":
+                if (tag == "ol" || tag == "li"), !val.isEmpty {
+                    kept.append(DOMAttribute(name: name, value: val))
+                }
+            case "dir", "lang":
+                if !val.isEmpty { kept.append(DOMAttribute(name: name, value: val)) }
+            case "data-latex" where tag == "math":
                 if !val.isEmpty { kept.append(DOMAttribute(name: "data-latex", value: val)) }
             default:
-                break
+                if isMath && allowedMathMLAttrs.contains(name), !val.isEmpty {
+                    kept.append(DOMAttribute(name: name, value: val))
+                }
             }
         }
         el.attributes = kept
+    }
 
-        // Unwrap bare attribute-less spans/divs/cites to keep HTML compact and clean.
-        if el.attributes.isEmpty {
-            if currentTag == "span" || currentTag == "cite" {
-                unwrap(el)
-                return
-            }
-            if currentTag == "div" {
-                // Only unwrap div when it has no direct meaningful text mixed with blocks, or just wraps block elements.
-                let hasOnlyElementChildren = el.childNodes.allSatisfy {
-                    $0.nodeType == .element || ($0.nodeType == .text && ($0 as! DOMText).data.trimmed.isEmpty)
+    private static func sanitizeSVG(_ svg: DOMElement) {
+        for bad in svg.all("script, foreignObject, iframe, object, embed") { bad.remove() }
+        func clean(_ el: DOMElement) {
+            var kept: [DOMAttribute] = []
+            for attr in el.attributes {
+                let lower = attr.name.lowercased()
+                if lower.hasPrefix("on") { continue }
+                if (lower == "href" || lower == "xlink:href"),
+                   attr.value.trimmed.lowercased().hasPrefix("javascript:") {
+                    continue
                 }
-                if hasOnlyElementChildren {
-                    unwrap(el)
-                    return
+                if lower == "style" {
+                    if let safe = sanitizeStyle(attr.value) {
+                        kept.append(DOMAttribute(name: "style", value: safe))
+                    }
+                    continue
                 }
+                kept.append(attr)
             }
+            el.attributes = kept
+            for child in el.children { clean(child) }
         }
+        clean(svg)
+    }
+
+    private static func sanitizeStyle(_ raw: String) -> String? {
+        var safeParts: [String] = []
+        for decl in raw.split(separator: ";") {
+            let parts = decl.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let prop = parts[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let val = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !prop.isEmpty, !val.isEmpty else { continue }
+
+            let lowerVal = val.lowercased()
+            if lowerVal.contains("url(") || lowerVal.contains("expression(")
+                || lowerVal.contains("@import") || lowerVal.contains("javascript:") {
+                continue
+            }
+
+            let isSafeProp = prop.hasPrefix("--ltx-") || allowedStyleProperties.contains(prop)
+            guard isSafeProp else { continue }
+            safeParts.append("\(prop):\(val)")
+        }
+        return safeParts.isEmpty ? nil : safeParts.joined(separator: ";")
     }
 
     private static func unwrap(_ element: DOMElement) {
