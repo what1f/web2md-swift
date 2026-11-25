@@ -3,20 +3,20 @@
 import PackageDescription
 
 let package = Package(
-    name: "Web2MD",
+    name: "WebReadify",
     platforms: [
         .iOS(.v17),
         .macOS(.v14),
     ],
     products: [
-        .library(name: "Web2MD", targets: ["Web2MD"]),
-        .executable(name: "web2md", targets: ["Web2MDCLI"]),
+        .library(name: "WebReadify", targets: ["WebReadify"]),
+        .executable(name: "webreadify", targets: ["WebReadifyCLI"]),
     ],
     dependencies: [
         .package(url: "https://github.com/scinfu/SwiftSoup.git", from: "2.13.0"),
     ],
     targets: [
-        .target(name: "Web2MD", dependencies: ["SwiftSoup"]),
-        .executableTarget(name: "Web2MDCLI", dependencies: ["Web2MD"]),
+        .target(name: "WebReadify", dependencies: ["SwiftSoup"]),
+        .executableTarget(name: "WebReadifyCLI", dependencies: ["WebReadify"]),
     ]
 )

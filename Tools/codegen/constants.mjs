@@ -1,4 +1,4 @@
-// Generates Sources/Web2MD/Generic/Constants.swift from upstream defuddle.
+// Generates Sources/WebReadify/Generic/Constants.swift from upstream defuddle.
 // Usage: node constants.mjs <defuddle-dir> > Constants.swift
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';

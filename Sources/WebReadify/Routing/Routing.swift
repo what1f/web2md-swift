@@ -4,9 +4,9 @@ import Foundation
 ///
 /// Return `nil` to decline (the next matching rule, then the generic parser, gets a turn).
 /// Throw to report a failure; whether the router falls through depends on the rule.
-public protocol Web2MDParser: Sendable {
+public protocol WebReadifyParser: Sendable {
     var name: String { get }
-    func parse(_ context: ParseContext) async throws -> Web2MDDocument?
+    func parse(_ context: ParseContext) async throws -> WebReadifyDocument?
 }
 
 // MARK: - Matchers
@@ -90,7 +90,7 @@ public struct ParserRule: Sendable {
     public var name: String
     public var url: URLMatcher?
     public var page: PageMatcher?
-    public var parser: any Web2MDParser
+    public var parser: any WebReadifyParser
     /// When true, a failure from this parser is final instead of falling back to
     /// the next rule and the generic parser. Use it when the generic output for
     /// that site is known to be wrong (e.g. X pages, where it picks up UI chrome).
@@ -101,7 +101,7 @@ public struct ParserRule: Sendable {
         url: URLMatcher? = nil,
         page: PageMatcher? = nil,
         exclusive: Bool = false,
-        parser: any Web2MDParser
+        parser: any WebReadifyParser
     ) {
         precondition(url != nil || page != nil, "A rule needs a URL or page matcher")
         self.name = name ?? parser.name
@@ -119,7 +119,7 @@ public struct ParserRule: Sendable {
 /// Everything a parser needs. The page is downloaded at most once and shared.
 public final class ParseContext: @unchecked Sendable {
     public let url: URL
-    public let options: Web2MDOptions
+    public let options: WebReadifyOptions
     public let client: HTTPClient
 
     private let lock = NSLock()
@@ -127,7 +127,7 @@ public final class ParseContext: @unchecked Sendable {
     private var cachedDocument: DOMDocument?
     private var pageTask: Task<FetchedPage, Error>?
 
-    init(url: URL, options: Web2MDOptions, client: HTTPClient, page: FetchedPage? = nil) {
+    init(url: URL, options: WebReadifyOptions, client: HTTPClient, page: FetchedPage? = nil) {
         self.url = url
         self.options = options
         self.client = client
@@ -137,6 +137,11 @@ public final class ParseContext: @unchecked Sendable {
     /// Whether the HTML has already been downloaded or supplied.
     public var hasPage: Bool {
         lock.withLock { cachedPage != nil }
+    }
+
+    /// Fetch an HTML page from an arbitrary URL using the context's client and options.
+    public func fetchPage(_ url: URL) async throws -> FetchedPage {
+        try await PageFetcher(client: client, options: options).fetch(url)
     }
 
     /// The page HTML, downloading it on first use.
@@ -178,25 +183,25 @@ public final class ParseContext: @unchecked Sendable {
 
 // MARK: - Engine
 
-/// Converts web pages to Markdown.
+/// Converts web pages into clean, readable documents (Markdown, clean semantic HTML, raw HTML).
 ///
 /// Requests go through `rules` in order; the first rule whose matchers pass gets
 /// the request. When no rule matches, or a non-exclusive parser declines or
 /// fails, `fallback` (the generic article extractor) handles the page.
-public struct Web2MD: Sendable {
+public struct WebReadify: Sendable {
     public var rules: [ParserRule]
-    public var fallback: any Web2MDParser
+    public var fallback: any WebReadifyParser
     public var client: HTTPClient
-    public var options: Web2MDOptions
+    public var options: WebReadifyOptions
 
     /// Built-in site rules.
-    public static var defaultRules: [ParserRule] { [XParser.rule] }
+    public static var defaultRules: [ParserRule] { [XParser.rule, ArxivParser.rule] }
 
     public init(
-        rules: [ParserRule] = Web2MD.defaultRules,
-        fallback: any Web2MDParser = GenericParser(),
+        rules: [ParserRule] = WebReadify.defaultRules,
+        fallback: any WebReadifyParser = GenericParser(),
         client: HTTPClient = URLSessionHTTPClient(),
-        options: Web2MDOptions = Web2MDOptions()
+        options: WebReadifyOptions = WebReadifyOptions()
     ) {
         self.rules = rules
         self.fallback = fallback
@@ -209,21 +214,21 @@ public struct Web2MD: Sendable {
         rules.insert(rule, at: 0)
     }
 
-    public func convert(_ url: URL) async throws -> Web2MDDocument {
+    public func convert(_ url: URL) async throws -> WebReadifyDocument {
         guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme), url.host != nil else {
-            throw Web2MDError.invalidURL
+            throw WebReadifyError.invalidURL
         }
         return try await route(ParseContext(url: url, options: options, client: client))
     }
 
-    public func convert(_ string: String) async throws -> Web2MDDocument {
-        guard let url = URL(string: string.trimmed) else { throw Web2MDError.invalidURL }
+    public func convert(_ string: String) async throws -> WebReadifyDocument {
+        guard let url = URL(string: string.trimmed) else { throw WebReadifyError.invalidURL }
         return try await convert(url)
     }
 
     /// Converts HTML you already have. URL-only rules still apply, so an X URL
     /// with its HTML still goes to the X parser.
-    public func convert(html: String, url: URL) async throws -> Web2MDDocument {
+    public func convert(html: String, url: URL) async throws -> WebReadifyDocument {
         let page = FetchedPage(url: url, html: html, contentType: "text/html")
         return try await route(ParseContext(url: url, options: options, client: client, page: page))
     }
@@ -234,18 +239,18 @@ public struct Web2MD: Sendable {
         rules.first { !$0.needsPage && $0.url?.test(url) == true }?.parser.name
     }
 
-    private func route(_ context: ParseContext) async throws -> Web2MDDocument {
+    private func route(_ context: ParseContext) async throws -> WebReadifyDocument {
         var lastError: Error?
         var tried = Set<Int>()
 
-        func attempt(_ index: Int) async throws -> Web2MDDocument? {
+        func attempt(_ index: Int) async throws -> WebReadifyDocument? {
             let rule = rules[index]
             tried.insert(index)
             do {
-                if let document = try await rule.parser.parse(context), !document.markdown.trimmed.isEmpty {
+                if let document = try await rule.parser.parse(context), document.hasReadableContent {
                     return document
                 }
-                if rule.exclusive { throw lastError ?? Web2MDError.noContent }
+                if rule.exclusive { throw lastError ?? WebReadifyError.noContent }
             } catch {
                 if error is CancellationError { throw error }
                 if rule.exclusive { throw error }
@@ -271,13 +276,13 @@ public struct Web2MD: Sendable {
         }
 
         do {
-            if let document = try await fallback.parse(context), !document.markdown.trimmed.isEmpty {
+            if let document = try await fallback.parse(context), document.hasReadableContent {
                 return document
             }
         } catch {
             if error is CancellationError { throw error }
             throw lastError ?? error
         }
-        throw lastError ?? Web2MDError.noContent
+        throw lastError ?? WebReadifyError.noContent
     }
 }

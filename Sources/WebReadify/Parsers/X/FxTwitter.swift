@@ -4,7 +4,7 @@ import Foundation
 /// which returns X articles as raw Draft.js content.
 struct FxTwitterAPI {
     static let host = "https://api.fxtwitter.com"
-    static let userAgent = "Mozilla/5.0 (compatible; Web2MD/1.0; +https://github.com/what1f/web2md-swift)"
+    static let userAgent = "Mozilla/5.0 (compatible; WebReadify/1.0; +https://github.com/what1f/webreadify)"
 
     let context: ParseContext
 
@@ -28,7 +28,7 @@ struct FxTwitterAPI {
         if let status = try await status(id: id, user: user) {
             return Conversation(status: status, thread: [status])
         }
-        throw lastError ?? Web2MDError.unavailable("This post is unavailable")
+        throw lastError ?? WebReadifyError.unavailable("This post is unavailable")
     }
 
     /// A single post (v2, then v1).

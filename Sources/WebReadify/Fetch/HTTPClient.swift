@@ -15,7 +15,7 @@ public struct URLSessionHTTPClient: HTTPClient {
 
     public func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw Web2MDError.unavailable("No HTTP response") }
+        guard let http = response as? HTTPURLResponse else { throw WebReadifyError.unavailable("No HTTP response") }
         return (data, http)
     }
 }
@@ -31,7 +31,7 @@ public struct FetchedPage: Sendable {
 enum UserAgents {
     static let browser =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
-    static let reader = "Mozilla/5.0 (compatible; Web2MD/1.0; +https://github.com/what1f/web2md-swift)"
+    static let reader = "Mozilla/5.0 (compatible; WebReadify/1.0; +https://github.com/what1f/webreadify)"
     /// Hosts that serve complete server-rendered pages to crawlers.
     static let readerHosts = ["github.com"]
 
@@ -44,7 +44,7 @@ enum UserAgents {
 
 struct PageFetcher {
     let client: HTTPClient
-    let options: Web2MDOptions
+    let options: WebReadifyOptions
 
     func fetch(_ url: URL) async throws -> FetchedPage {
         var request = URLRequest(url: url, timeoutInterval: options.timeout)
@@ -52,14 +52,14 @@ struct PageFetcher {
         request.setValue("text/html,application/xhtml+xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
         if let language = options.language { request.setValue(language, forHTTPHeaderField: "Accept-Language") }
         let (data, response) = try await client.data(for: request)
-        guard (200..<300).contains(response.statusCode) else { throw Web2MDError.httpStatus(response.statusCode) }
+        guard (200..<300).contains(response.statusCode) else { throw WebReadifyError.httpStatus(response.statusCode) }
         let contentType = response.value(forHTTPHeaderField: "Content-Type") ?? ""
         let lowered = contentType.lowercased()
         if !lowered.isEmpty, !lowered.contains("html"), !lowered.contains("xml") {
-            throw Web2MDError.notHTML(contentType)
+            throw WebReadifyError.notHTML(contentType)
         }
-        guard data.count <= options.maxPageBytes else { throw Web2MDError.tooLarge }
-        guard let html = HTMLDecoding.decode(data, contentType: contentType) else { throw Web2MDError.decodingFailed }
+        guard data.count <= options.maxPageBytes else { throw WebReadifyError.tooLarge }
+        guard let html = HTMLDecoding.decode(data, contentType: contentType) else { throw WebReadifyError.decodingFailed }
         return FetchedPage(url: response.url ?? url, html: html, contentType: contentType)
     }
 }

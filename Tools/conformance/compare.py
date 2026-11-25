@@ -13,7 +13,7 @@ show_diff = '--diff' in args
 args = [a for a in args if a != '--diff']
 name_filter = args[0] if args else ''
 root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-binary = os.path.join(root, '.build/release/web2md')
+binary = os.path.join(root, '.build/release/webreadify')
 fixtures = os.path.join(repo, 'tests/fixtures')
 expected_dir = os.path.join(repo, 'tests/expected')
 

@@ -1,22 +1,23 @@
 import Foundation
 
 /// The fallback parser: defuddle's article extraction followed by Markdown conversion.
-public struct GenericParser: Web2MDParser {
+public struct GenericParser: WebReadifyParser {
     public let name = "generic"
 
     public init() {}
 
-    public func parse(_ context: ParseContext) async throws -> Web2MDDocument? {
+    public func parse(_ context: ParseContext) async throws -> WebReadifyDocument? {
         let page = try await context.page()
         let box = UncheckedBox(try await context.document().cloneDocument())
         let options = context.options
         let url = page.url
+        let rawHTML = options.includeRawHTML ? page.html : nil
         return try await Self.onLargeStack {
-            Self.convert(box.value, url: url, options: options)
+            Self.convert(box.value, url: url, rawHTML: rawHTML, options: options)
         }
     }
 
-    static func convert(_ document: DOMDocument, url: URL, options: Web2MDOptions) -> Web2MDDocument? {
+    static func convert(_ document: DOMDocument, url: URL, rawHTML: String?, options: WebReadifyOptions) -> WebReadifyDocument? {
         var engineOptions = DefuddleOptions()
         engineOptions.removeImages = options.removeImages
         let result = DefuddleEngine(document: document, url: url.absoluteString, options: engineOptions).parse()
@@ -26,7 +27,7 @@ public struct GenericParser: Web2MDParser {
             markdown = "![](\(meta.image))\n\n" + markdown
         }
         if markdown.trimmed.isEmpty { return nil }
-        return Web2MDDocument(
+        return WebReadifyDocument(
             url: url,
             title: meta.title,
             author: meta.author,
@@ -36,8 +37,11 @@ public struct GenericParser: Web2MDParser {
             image: meta.image,
             language: meta.language,
             favicon: meta.favicon,
+            kind: .article,
+            preferredFormat: .markdown,
             markdown: markdown,
-            html: result.content,
+            cleanHTML: result.content,
+            rawHTML: rawHTML,
             parser: "generic"
         )
     }

@@ -1,7 +1,20 @@
 import Foundation
 
-/// The result of converting a web page.
-public struct Web2MDDocument: Sendable, Equatable {
+/// High-level classification of a readified web document.
+public enum DocumentKind: String, Sendable, Equatable, Codable {
+    case article
+    case paper
+    case post
+}
+
+/// Preferred readable representation for rendering this document.
+public enum ContentFormat: String, Sendable, Equatable, Codable {
+    case markdown
+    case cleanHTML = "clean_html"
+}
+
+/// The result of converting a web page into readable formats.
+public struct WebReadifyDocument: Sendable, Equatable {
     public var url: URL
     public var title: String
     public var author: String
@@ -13,14 +26,22 @@ public struct Web2MDDocument: Sendable, Equatable {
     public var image: String
     public var language: String
     public var favicon: String
+    public var kind: DocumentKind
+    public var preferredFormat: ContentFormat
     public var markdown: String
-    /// Cleaned article HTML when the parser produced HTML first.
-    public var html: String?
+    /// Whitelist-cleaned semantic HTML suitable for direct reader rendering.
+    public var cleanHTML: String?
+    /// Original HTML fetched for this document when available and enabled.
+    public var rawHTML: String?
     public var wordCount: Int
     /// Name of the parser that produced this document.
     public var parser: String
-    /// Parser-specific values (e.g. `authorHandle` for X).
+    /// Parser-specific values (e.g. `authorHandle` for X, `arxivID` / `pdfURL` for arXiv).
     public var extras: [String: String]
+
+    public var hasReadableContent: Bool {
+        !markdown.trimmed.isEmpty || !(cleanHTML?.trimmed.isEmpty ?? true)
+    }
 
     public init(
         url: URL,
@@ -32,8 +53,11 @@ public struct Web2MDDocument: Sendable, Equatable {
         image: String = "",
         language: String = "",
         favicon: String = "",
+        kind: DocumentKind = .article,
+        preferredFormat: ContentFormat = .markdown,
         markdown: String,
-        html: String? = nil,
+        cleanHTML: String? = nil,
+        rawHTML: String? = nil,
         wordCount: Int? = nil,
         parser: String,
         extras: [String: String] = [:]
@@ -47,15 +71,18 @@ public struct Web2MDDocument: Sendable, Equatable {
         self.image = image
         self.language = language
         self.favicon = favicon
+        self.kind = kind
+        self.preferredFormat = preferredFormat
         self.markdown = markdown
-        self.html = html
+        self.cleanHTML = cleanHTML
+        self.rawHTML = rawHTML
         self.wordCount = wordCount ?? TextMetrics.countWords(markdown)
         self.parser = parser
         self.extras = extras
     }
 }
 
-public struct Web2MDOptions: Sendable {
+public struct WebReadifyOptions: Sendable {
     /// Preferred content language (BCP 47), sent as `Accept-Language`.
     public var language: String?
     /// Include replies and comments from site-specific parsers.
@@ -64,6 +91,8 @@ public struct Web2MDOptions: Sendable {
     public var removeImages: Bool
     /// Put the cover image at the top of the Markdown when a parser knows it.
     public var includeCoverImage: Bool
+    /// Keep the fetched raw HTML on `WebReadifyDocument.rawHTML`.
+    public var includeRawHTML: Bool
     /// Request timeout in seconds.
     public var timeout: TimeInterval
     /// Maximum page size in bytes.
@@ -76,21 +105,23 @@ public struct Web2MDOptions: Sendable {
         includeReplies: Bool = false,
         removeImages: Bool = false,
         includeCoverImage: Bool = true,
+        includeRawHTML: Bool = true,
         timeout: TimeInterval = 20,
-        maxPageBytes: Int = 5 * 1024 * 1024,
+        maxPageBytes: Int = 10 * 1024 * 1024,
         userAgent: String? = nil
     ) {
         self.language = language
         self.includeReplies = includeReplies
         self.removeImages = removeImages
         self.includeCoverImage = includeCoverImage
+        self.includeRawHTML = includeRawHTML
         self.timeout = timeout
         self.maxPageBytes = maxPageBytes
         self.userAgent = userAgent
     }
 }
 
-public enum Web2MDError: Error, Sendable, Equatable, LocalizedError {
+public enum WebReadifyError: Error, Sendable, Equatable, LocalizedError {
     case invalidURL
     case httpStatus(Int)
     case notHTML(String)

@@ -5,7 +5,7 @@ import Foundation
 /// X pages render client-side, so HTML extraction picks up UI chrome (author
 /// names, like counts) instead of content. This parser reads structured data
 /// from the FxTwitter API instead and never falls back to the generic parser.
-public struct XParser: Web2MDParser {
+public struct XParser: WebReadifyParser {
     public let name = "x"
 
     public init() {}
@@ -38,7 +38,7 @@ public struct XParser: Web2MDParser {
         return PostReference(user: user, id: match[2] ?? "")
     }
 
-    public func parse(_ context: ParseContext) async throws -> Web2MDDocument? {
+    public func parse(_ context: ParseContext) async throws -> WebReadifyDocument? {
         guard let reference = Self.postReference(context.url) else { return nil }
         let api = FxTwitterAPI(context: context)
         let conversation = try await api.conversation(id: reference.id, user: reference.user)
@@ -62,7 +62,7 @@ public struct XParser: Web2MDParser {
             .filter { !$0.trimmed.isEmpty }
             .joined(separator: "\n\n")
         let first = posts.first ?? status
-        return Web2MDDocument(
+        return WebReadifyDocument(
             url: canonical,
             title: XPostRenderer.title(first),
             author: author["name"].string ?? handle,
@@ -72,6 +72,8 @@ public struct XParser: Web2MDParser {
             image: XPostRenderer.firstImage(first) ?? "",
             language: status["lang"].string.flatMap { ["und", "zxx", "qme", "qam"].contains($0) ? nil : $0 } ?? "",
             favicon: "https://abs.twimg.com/favicons/twitter.3.ico",
+            kind: .post,
+            preferredFormat: .markdown,
             markdown: markdown,
             parser: name,
             extras: extras
@@ -84,7 +86,7 @@ public struct XParser: Web2MDParser {
         url: URL,
         api: FxTwitterAPI,
         extras: [String: String]
-    ) async throws -> Web2MDDocument {
+    ) async throws -> WebReadifyDocument {
         let author = status["author"]
         let embeds = await embeddedPosts(XArticleRenderer.embeddedTweetIDs(article), api: api)
         var body = XArticleRenderer(article: article, embeds: embeds).render()
@@ -110,7 +112,7 @@ public struct XParser: Web2MDParser {
         if let id = article["id"].string { extras["articleID"] = id }
 
         let title = article["title"].text.trimmed
-        return Web2MDDocument(
+        return WebReadifyDocument(
             url: url,
             title: title.isEmpty ? XPostRenderer.title(status) : title,
             author: author["name"].string ?? author["screen_name"].text,
@@ -120,6 +122,8 @@ public struct XParser: Web2MDParser {
             image: cover,
             language: status["lang"].string.flatMap { ["und", "zxx", "qme", "qam"].contains($0) ? nil : $0 } ?? "",
             favicon: "https://abs.twimg.com/favicons/twitter.3.ico",
+            kind: .article,
+            preferredFormat: .markdown,
             markdown: markdown,
             wordCount: TextMetrics.countWords(body),
             parser: name,
