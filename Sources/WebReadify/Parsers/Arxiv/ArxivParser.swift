@@ -164,8 +164,9 @@ public struct ArxivParser: WebReadifyParser {
         convertMathElements(in: body, doc: doc)
         convertListings(in: body, doc: doc)
 
-        // 6. Normalize structural academic elements (abstract, figures, tables, callouts, bibliography, headings).
+        // 6. Normalize structural academic elements (abstract, lists, figures, tables, callouts, bibliography, headings).
         normalizeAbstract(in: body, doc: doc)
+        normalizeLists(in: body, doc: doc)
         convertSpanTabulars(in: body)
         normalizeFiguresAndTables(in: body, doc: doc)
         normalizeCallouts(in: body)
@@ -546,8 +547,43 @@ public struct ArxivParser: WebReadifyParser {
         abs.replaceWith(section)
     }
 
+    /// Removes redundant LaTeXML bullet/number tags (`•`, `1.`) that cause double markers in HTML lists,
+    /// and folds custom item labels (`RQ1`, `LCW1`) inline into the item's opening paragraph.
+    private static func normalizeLists(in body: DOMElement, doc: DOMDocument) {
+        let bulletMarkers: Set<String> = ["•", "◦", "▪", "▫", "‣", "⁃", "–", "—", "-", "*", "·"]
+        for list in body.all("ul, ol") {
+            if list.closest(".ltx_bibliography") != nil { continue }
+            var customLabelCount = 0
+            let items = list.children.filter { $0.localName == "li" }
+            for item in items {
+                guard let tag = item.children.first(where: { $0.hasClass("ltx_tag_item") }) else { continue }
+                let label = cleanWhitespace(tag.textContent)
+                let isRedundantBullet = list.localName == "ul" && (label.isEmpty || bulletMarkers.contains(label))
+                let isRedundantNumber = list.localName == "ol" && label.jsTest("^\\(?\\d+[.)]?\\)?$")
+                if isRedundantBullet || isRedundantNumber {
+                    tag.remove()
+                    continue
+                }
+                // Custom label (e.g. "RQ1", "LCW1"): move inline into the opening paragraph.
+                customLabelCount += 1
+                let strong = doc.createElement("strong")
+                strong.setAttribute("class", "item-label")
+                strong.appendChild(doc.createTextNode(label + " "))
+                tag.remove()
+                if let firstP = item.querySelector("p") {
+                    firstP.insertBefore(strong, firstP.firstChild)
+                } else {
+                    item.insertBefore(strong, item.firstChild)
+                }
+            }
+            if !items.isEmpty, customLabelCount == items.count {
+                list.setAttribute("class", "paper-deflist")
+            }
+        }
+    }
+
     /// Converts LaTeXML CSS-table spans (`span.ltx_tabular`, emitted inside `\resizebox`/`\scalebox`)
-    /// into real semantic `<table>` elements with `colspan`/`rowspan` attributes.
+    /// into real semantic `<table>` elements with `colspan`/`rowspan`, alignment, and header promotion.
     private static func convertSpanTabulars(in body: DOMElement) {
         for tabular in body.all("span.ltx_tabular, div.ltx_tabular") {
             tabular.setLocalName("table")
@@ -555,16 +591,40 @@ public struct ArxivParser: WebReadifyParser {
             for el in tabular.all("span.ltx_tbody, div.ltx_tbody") { el.setLocalName("tbody") }
             for el in tabular.all("span.ltx_tfoot, div.ltx_tfoot") { el.setLocalName("tfoot") }
             for el in tabular.all("span.ltx_tr, div.ltx_tr") { el.setLocalName("tr") }
-            for cell in tabular.all("span.ltx_th, span.ltx_td, div.ltx_th, div.ltx_td") {
-                let classes = cell.classList
-                cell.setLocalName(classes.contains("ltx_th") ? "th" : "td")
-                for cls in classes {
-                    if cls.hasPrefix("ltx_colspan_"), let n = Int(cls.dropFirst("ltx_colspan_".count)), n > 1 {
-                        cell.setAttribute("colspan", String(n))
-                    } else if cls.hasPrefix("ltx_rowspan_"), let n = Int(cls.dropFirst("ltx_rowspan_".count)), n > 1 {
-                        cell.setAttribute("rowspan", String(n))
+
+            let rows = tabular.all("tr")
+            for (rowIndex, row) in rows.enumerated() {
+                let cells = row.children.filter { $0.hasClass("ltx_th") || $0.hasClass("ltx_td") }
+                let isTopRuleRow = rowIndex == 0 && cells.contains { $0.hasClass("ltx_border_tt") }
+                let isSubHeaderRow = rowIndex == 1 && rows.first.map {
+                    $0.children.contains { $0.hasClass("ltx_colspan") || $0.hasClass("ltx_border_tt") }
+                } == true && cells.contains { $0.hasClass("ltx_border_t") || $0.hasClass("ltx_border_b") }
+
+                for cell in cells {
+                    let classes = cell.classList
+                    let isHeader = classes.contains("ltx_th") || isTopRuleRow || isSubHeaderRow
+                    cell.setLocalName(isHeader ? "th" : "td")
+                    for cls in classes {
+                        if cls.hasPrefix("ltx_colspan_"), let n = Int(cls.dropFirst("ltx_colspan_".count)), n > 1 {
+                            cell.setAttribute("colspan", String(n))
+                        } else if cls.hasPrefix("ltx_rowspan_"), let n = Int(cls.dropFirst("ltx_rowspan_".count)), n > 1 {
+                            cell.setAttribute("rowspan", String(n))
+                        } else if cls == "ltx_align_center" {
+                            cell.setAttribute("style", "text-align:center")
+                        } else if cls == "ltx_align_right" {
+                            cell.setAttribute("style", "text-align:right")
+                        }
                     }
                 }
+            }
+        }
+        // Also preserve alignment on native <table> cells.
+        for cell in body.all("table th, table td") where cell.getAttribute("style") == nil {
+            let classes = cell.classList
+            if classes.contains("ltx_align_center") {
+                cell.setAttribute("style", "text-align:center")
+            } else if classes.contains("ltx_align_right") {
+                cell.setAttribute("style", "text-align:right")
             }
         }
     }
@@ -651,6 +711,7 @@ public struct ArxivParser: WebReadifyParser {
     private static let allowedClasses: Set<String> = [
         "paper-abstract", "paper-figure", "figure-group", "paper-table", "table-scroll",
         "paper-callout", "paper-references", "paper-biblist", "paper-footnotes",
+        "paper-deflist", "item-label",
         "paper-ref", "footnote-ref", "bib-tag",
         "math", "math-inline", "math-display", "math-block", "math-row", "math-eqno",
     ]
@@ -744,6 +805,11 @@ public struct ArxivParser: WebReadifyParser {
             case "colspan", "rowspan":
                 if (currentTag == "td" || currentTag == "th"), let n = Int(val), n > 1 {
                     kept.append(DOMAttribute(name: name, value: String(n)))
+                }
+            case "style":
+                if (currentTag == "td" || currentTag == "th"),
+                   val == "text-align:center" || val == "text-align:right" || val == "text-align:left" {
+                    kept.append(DOMAttribute(name: "style", value: val))
                 }
             case "data-latex":
                 if !val.isEmpty { kept.append(DOMAttribute(name: "data-latex", value: val)) }
