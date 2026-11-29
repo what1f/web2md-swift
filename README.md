@@ -7,6 +7,7 @@ Turn web pages into clean, readable documents (Markdown, clean semantic HTML, an
 - **Site parsers through rules** — requests are routed by URL or page content to dedicated parsers, with the generic extractor as the fallback.
 - **arXiv papers** — `/pdf/`, `/abs/`, `/html/` and `ar5iv` URLs resolved to LaTeXML HTML, preserving equations (LaTeX), multi-panel SVG/PNG figures, complex tables (`colspan`/`rowspan`), footnotes, and internal citation/figure anchors.
 - **X (Twitter)** — posts, threads, quotes, media and long-form Articles with their cover image, headings, lists, quotes, code, embedded media and links.
+- **WeChat Official Accounts** — article text, inline images, author, account name, and publication time from public article links.
 
 Requires iOS 17 / macOS 14, Swift 6.
 

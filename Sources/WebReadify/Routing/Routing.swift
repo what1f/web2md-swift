@@ -195,7 +195,7 @@ public struct WebReadify: Sendable {
     public var options: WebReadifyOptions
 
     /// Built-in site rules.
-    public static var defaultRules: [ParserRule] { [XParser.rule, ArxivParser.rule] }
+    public static var defaultRules: [ParserRule] { [XParser.rule, ArxivParser.rule, WeChatParser.rule] }
 
     public init(
         rules: [ParserRule] = WebReadify.defaultRules,
